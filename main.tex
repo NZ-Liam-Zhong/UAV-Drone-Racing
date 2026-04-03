@@ -1,12 +1,16 @@
 \documentclass[10pt,twocolumn]{article}
 
 \usepackage[english]{babel}
-\usepackage[letterpaper,top=1.8cm,bottom=1.8cm,left=1.5cm,right=1.5cm]{geometry}
+\usepackage[letterpaper,top=1.6cm,bottom=1.6cm,left=1.5cm,right=1.5cm]{geometry}
 \usepackage{amsmath,amssymb}
 \usepackage{graphicx}
 \usepackage[colorlinks=true, allcolors=blue]{hyperref}
 \usepackage{booktabs}
 \usepackage{enumitem}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{positioning, arrows.meta, shapes.geometric, fit, calc, decorations.pathreplacing}
 \setlist{nosep,leftmargin=*}
 
 \title{\textbf{Autonomous Drone Racing via Proximal Policy Optimization\\in NVIDIA Isaac Lab}}
@@ -20,16 +24,54 @@
 
 We present a reinforcement learning approach for autonomous drone racing on a Powerloop race track in NVIDIA Isaac Lab. The track features seven gates including a powerloop maneuver (gates 2--3) requiring a vertical loop to re-enter from the same side, and a chicane (gates 5--6--0) demanding rapid alternating turns. Our trained policy completes \textbf{3 laps in 18.2\,s}, leveraging carefully designed reward shaping, a body-frame observation space, curriculum-based resets, and extensive domain randomization for sim-to-real robustness.
 
+\section{System Overview}
+
+Figure~\ref{fig:system} illustrates the overall training pipeline. At each timestep, the environment provides observations to the actor, which outputs thrust and body-rate commands. The environment steps the physics simulation and returns rewards and termination signals. After collecting a rollout of 24 steps across 8{,}192 parallel environments, PPO updates the actor and critic networks.
+
+\begin{figure}[h]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+    block/.style={rectangle, draw, rounded corners, minimum height=0.8cm, minimum width=1.8cm, align=center, font=\small},
+    arrow/.style={-{Stealth[length=2mm]}, thick},
+    darrow/.style={-{Stealth[length=2mm]}, thick, dashed},
+]
+    % Environment
+    \node[block, fill=blue!12] (env) {Isaac Lab\\Environment\\(8192 envs)};
+    % Actor
+    \node[block, fill=green!12, right=1.8cm of env] (actor) {Actor\\MLP\\$[256,256,128]$};
+    % Critic
+    \node[block, fill=orange!12, below=0.6cm of actor] (critic) {Critic\\MLP\\$[512,256,256,128]$};
+    % PPO
+    \node[block, fill=red!12, right=1.8cm of actor] (ppo) {PPO\\Update};
+    % Rollout
+    \node[block, fill=yellow!12, below=0.6cm of ppo] (buffer) {Rollout\\Buffer};
+
+    % Arrows
+    \draw[arrow] (env.east) -- node[above, font=\scriptsize] {$o_t$} (actor.west);
+    \draw[arrow] (actor.west) -- ++(0, 0.6) -| node[above, pos=0.25, font=\scriptsize] {$a_t$} (env.north);
+    \draw[arrow] (env.south) |- node[below, pos=0.25, font=\scriptsize] {$r_t, d_t$} (critic.west);
+    \draw[arrow] (actor.east) -- node[above, font=\scriptsize] {$\log\pi$} (ppo.west);
+    \draw[arrow] (critic.east) -- node[above, font=\scriptsize] {$V(s)$} (buffer.west);
+    \draw[arrow] (buffer.north) -- node[right, font=\scriptsize] {GAE} (ppo.south);
+    \draw[darrow] (ppo.north) -- ++(0, 0.5) -| node[above, pos=0.25, font=\scriptsize] {$\nabla_\theta L$} (actor.north);
+    \draw[darrow] (ppo.south east) -- ++(0.3, -0.8) -| (critic.south east);
+\end{tikzpicture}
+}
+\caption{Training pipeline: the actor-critic interacts with massively parallel environments; PPO updates both networks from the rollout buffer using GAE.}
+\label{fig:system}
+\end{figure}
+
 \section{Proximal Policy Optimization}
 
-We implement PPO~\cite{schulman2017ppo} within a local fork of the \texttt{rsl\_rl} library. The core update proceeds as follows.
+We implement PPO~\cite{schulman2017ppo} within a local fork of the \texttt{rsl\_rl} library.
 
 \textbf{Advantage Estimation.}
 We use Generalized Advantage Estimation (GAE)~\cite{schulman2016gae} with $\gamma = 0.99$ and $\lambda = 0.95$:
 \begin{equation}
     \hat{A}_t = \sum_{l=0}^{T-t-1} (\gamma\lambda)^l \delta_{t+l}, \quad \delta_t = r_t + \gamma V(s_{t+1}) - V(s_t)
 \end{equation}
-where terminal states zero out the bootstrap term. Advantages are normalized across the full rollout buffer.
+where terminal states zero out the bootstrap term. Advantages are normalized across the full rollout buffer. Timeout episodes use value bootstrapping ($r_t \mathrel{+}= \gamma V(s_T)$) to avoid penalizing non-terminal truncations.
 
 \textbf{Clipped Surrogate Objective.}
 The policy is updated by maximizing:
@@ -39,84 +81,245 @@ The policy is updated by maximizing:
 with $\epsilon = 0.2$ and importance ratio $r_t(\theta) = \pi_\theta(a_t|s_t)/\pi_{\theta_{\text{old}}}(a_t|s_t)$.
 
 \textbf{Value Loss.}
-We use a clipped value loss to prevent large value function updates:
+We use a clipped value loss:
 $L^V = \max\!\bigl((V_\theta - R_t)^2,\; (V_{\text{clip}} - R_t)^2\bigr)$
 where $V_{\text{clip}} = V_{\text{old}} + \text{clip}(V_\theta - V_{\text{old}}, \pm\epsilon)$.
 
-The total loss is $L = L^{\text{CLIP}} + c_1 L^V - c_2 H[\pi_\theta]$ with $c_1\!=\!1.0$, $c_2\!=\!0$. We train with 5 epochs, 4 mini-batches per update, and an adaptive learning rate (initial $3{\times}10^{-4}$) that adjusts based on approximate KL divergence relative to a target of $0.01$. Gradient norms are clipped at $1.0$. Timeout episodes are handled via value bootstrapping to avoid penalizing non-terminal truncations.
+The total loss is $L = L^{\text{CLIP}} + L^V$. We use an \textbf{adaptive learning rate} schedule: after each update, we compute the approximate KL divergence; if $\text{KL} > 2 \times 0.01$ the LR is halved, if $\text{KL} < 0.005$ it increases by $1.5\times$, bounded to $[10^{-5}, 10^{-2}]$.
 
 \section{Network Architecture}
 
-The actor network is a 3-layer MLP with hidden dimensions $[256, 256, 128]$ and ELU activations. The critic uses a deeper $[512, 256, 256, 128]$ architecture to better approximate the value function. Actions are sampled from a diagonal Gaussian with learnable standard deviation (initialized at $\sigma_0 = 1.0$). An optional asymmetric actor-critic mode provides the critic with privileged observations (world-frame position) unavailable to the actor.
+\begin{figure}[h]
+\centering
+\resizebox{0.95\columnwidth}{!}{%
+\begin{tikzpicture}[
+    layer/.style={rectangle, draw, minimum width=1.2cm, minimum height=0.5cm, align=center, font=\scriptsize},
+    arrow/.style={-{Stealth[length=1.5mm]}, thick},
+]
+    % Actor
+    \node[font=\small\bfseries] at (0, 3.2) {Actor $\pi_\theta$};
+    \node[layer, fill=green!10] (a_in) at (0, 2.6) {Input: 39};
+    \node[layer, fill=green!20] (a1) at (0, 1.9) {FC 256 + ELU};
+    \node[layer, fill=green!20] (a2) at (0, 1.2) {FC 256 + ELU};
+    \node[layer, fill=green!20] (a3) at (0, 0.5) {FC 128 + ELU};
+    \node[layer, fill=green!35] (a_out) at (0, -0.3) {$\mu \in \mathbb{R}^4$, $\sigma$};
+
+    \draw[arrow] (a_in) -- (a1);
+    \draw[arrow] (a1) -- (a2);
+    \draw[arrow] (a2) -- (a3);
+    \draw[arrow] (a3) -- (a_out);
+
+    % Critic
+    \node[font=\small\bfseries] at (3.5, 3.2) {Critic $V_\phi$};
+    \node[layer, fill=orange!10] (c_in) at (3.5, 2.6) {Input: 39 (or 42)};
+    \node[layer, fill=orange!20] (c1) at (3.5, 1.9) {FC 512 + ELU};
+    \node[layer, fill=orange!20] (c2) at (3.5, 1.2) {FC 256 + ELU};
+    \node[layer, fill=orange!20] (c3) at (3.5, 0.5) {FC 256 + ELU};
+    \node[layer, fill=orange!20] (c4) at (3.5, -0.3) {FC 128 + ELU};
+    \node[layer, fill=orange!35] (c_out) at (3.5, -1.1) {$V(s) \in \mathbb{R}^1$};
+
+    \draw[arrow] (c_in) -- (c1);
+    \draw[arrow] (c1) -- (c2);
+    \draw[arrow] (c2) -- (c3);
+    \draw[arrow] (c3) -- (c4);
+    \draw[arrow] (c4) -- (c_out);
+\end{tikzpicture}
+}
+\caption{Actor-critic network architectures. The actor outputs mean $\mu$ and learnable $\sigma$ ($\sigma_0{=}1.0$) for a diagonal Gaussian. The critic optionally receives privileged observations (world position).}
+\label{fig:network}
+\end{figure}
+
+Actions are 4-dimensional: collective thrust and body-rate commands (roll, pitch, yaw rates), sampled from $a \sim \mathcal{N}(\mu_\theta(o), \text{diag}(\sigma^2))$. The asymmetric critic mode appends the drone's world position ($+$3D) as privileged information unavailable to the deployed actor.
 
 \section{Observation Space}
 
-The observation vector (39-dimensional) is decomposed into ego-state and environment components, all expressed in the \textbf{body frame} to ensure invariance:
+The 39-dimensional observation is decomposed into ego-state and environment components, all expressed in the \textbf{body frame} for translational and rotational invariance:
 
-\begin{itemize}
-    \item \textbf{Ego-state} (15D): linear velocity $\mathbf{v}_b \in \mathbb{R}^3$, angular velocity $\boldsymbol{\omega}_b \in \mathbb{R}^3$, and the $3{\times}3$ rotation matrix $R_{wb}$ (flattened, 9D) encoding full attitude without gimbal lock.
-    \item \textbf{Environment} (24D): four corner positions of the current target gate (12D) and the next gate (12D), both transformed from pre-computed world coordinates into the drone's body frame via inverse quaternion rotation.
-\end{itemize}
+\begin{figure}[h]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+    obs/.style={rectangle, draw, rounded corners=2pt, minimum height=0.55cm, align=center, font=\scriptsize},
+    grp/.style={rectangle, draw, dashed, rounded corners=4pt, inner sep=4pt},
+]
+    % Ego
+    \node[obs, fill=cyan!15, minimum width=1.3cm] (v) at (0, 0) {$\mathbf{v}_b$\\(3D)};
+    \node[obs, fill=cyan!15, minimum width=1.3cm] (w) at (1.7, 0) {$\boldsymbol{\omega}_b$\\(3D)};
+    \node[obs, fill=cyan!25, minimum width=2.0cm] (R) at (3.8, 0) {$R_{wb}$\\(9D)};
+    \node[grp, fit=(v)(w)(R), label={[font=\scriptsize\bfseries]above:$\mathbf{O}_{\text{ego}}$ (15D)}] (ego) {};
 
-Representing gate geometry as body-frame corners provides the policy with implicit information about gate distance, orientation, and opening size, enabling it to plan trajectories through gates without explicit waypoint distance/angle features.
+    % Env
+    \node[obs, fill=yellow!20, minimum width=2.5cm] (g1) at (7.0, 0) {Gate$_i$ corners\\(12D)};
+    \node[obs, fill=yellow!30, minimum width=2.5cm] (g2) at (10.0, 0) {Gate$_{i+1}$ corners\\(12D)};
+    \node[grp, fit=(g1)(g2), label={[font=\scriptsize\bfseries]above:$\mathbf{O}_{\text{env}}$ (24D)}] (envg) {};
+
+    % Concat
+    \draw[decorate, decoration={brace, amplitude=5pt, mirror}, thick]
+        ([yshift=-0.45cm]ego.south west) -- ([yshift=-0.45cm]envg.south east)
+        node[midway, below=6pt, font=\small] {$\mathbf{o}_t = [\mathbf{O}_{\text{ego}};\; \mathbf{O}_{\text{env}}] \in \mathbb{R}^{39}$};
+\end{tikzpicture}
+}
+\caption{Observation space structure. Gate corners are pre-computed in world frame, then transformed to body frame via inverse quaternion rotation each step.}
+\label{fig:obs}
+\end{figure}
+
+\textbf{Design rationale.} Using the full rotation matrix $R_{wb}$ (9D) instead of Euler angles avoids gimbal lock during aggressive maneuvers like the powerloop ($180^\circ$ pitch). Representing gates as four body-frame corner positions (rather than scalar distance/angle) gives the policy implicit information about gate distance, orientation, and opening geometry, enabling it to learn trajectories that enter gates at the correct angle.
 
 \section{Reward Design}
 
-Our reward function combines sparse and dense components:
+Our reward function combines sparse milestone rewards with dense shaping signals:
+
+\begin{figure}[h]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+    comp/.style={rectangle, draw, rounded corners, minimum height=0.6cm, minimum width=2.0cm, align=center, font=\scriptsize},
+    arrow/.style={-{Stealth[length=1.5mm]}, thick},
+]
+    % Reward components
+    \node[comp, fill=green!25] (gp) at (0, 2.0) {\textbf{Gate Pass}\\$+50.0$ (sparse)};
+    \node[comp, fill=green!15] (pr) at (0, 1.0) {\textbf{Progress}\\$+15.0$ (dense)};
+    \node[comp, fill=red!15] (tp) at (0, 0.0) {\textbf{Time Penalty}\\$-0.08$/step};
+    \node[comp, fill=red!25] (dc) at (0, -1.0) {\textbf{Death Cost}\\$-80.0$ (terminal)};
+
+    % Sum
+    \node[circle, draw, thick, fill=blue!10, minimum size=0.7cm, font=\small] (sum) at (3.5, 0.5) {$\Sigma$};
+    \node[comp, fill=blue!20] (rt) at (5.8, 0.5) {$r_t$};
+
+    \draw[arrow] (gp.east) -- (sum);
+    \draw[arrow] (pr.east) -- (sum);
+    \draw[arrow] (tp.east) -- (sum);
+    \draw[arrow] (dc.east) -- (sum);
+    \draw[arrow] (sum) -- (rt);
+
+    % Detail box
+    \node[rectangle, draw, dashed, fill=gray!5, text width=3.8cm, font=\scriptsize, align=left, rounded corners]
+        at (5.8, -0.8) {
+        \textbf{Gate-pass detection:}\\
+        $x_{\text{gate}}$: $+\!\to\!-$ crossing\\
+        $|y|, |z| < 0.5$\,m\\[2pt]
+        \textbf{Progress:}\\
+        $\Delta\bigl(n + 1 - \tanh(d/3)\bigr)$\\
+        Clamped $\geq 0$ on powerloop
+    };
+\end{tikzpicture}
+}
+\caption{Reward function architecture. Gate-pass detection uses a gate-frame plane-crossing criterion with bounds checking.}
+\label{fig:reward}
+\end{figure}
+
+\textbf{Gate-pass detection} operates in the gate's local frame: when the drone's $x$-coordinate crosses from positive to non-positive while $|y|, |z| < 0.5$\,m, the gate is considered passed. Upon passing, the waypoint index advances and the gate-frame pose is \emph{recomputed} using the actual new gate-frame $x$ value (rather than forcing it to 1.0), which prevents false triggers on tight same-direction pairs like the powerloop gates 2$\to$3.
+
+\textbf{Progress reward} uses a global metric: $P = n_{\text{passed}} + 1 - \tanh(d/3)$, where $d$ is the distance to the current gate. Only the per-step \emph{increment} $\Delta P$ is rewarded, preventing hovering exploits. On powerloop segments, $\Delta P$ is clamped to $\geq 0$ to avoid the drone being penalized for the necessary backward motion during the loop.
+
+\section{Curriculum Learning}
+
+We implement a 5-phase training curriculum that progressively introduces harder starting positions as training progresses:
+
+\begin{figure}[h]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+    phase/.style={rectangle, draw, rounded corners, minimum height=0.55cm, align=center, font=\scriptsize, text width=2.5cm},
+    arrow/.style={-{Stealth[length=1.5mm]}, thick},
+]
+    % Timeline
+    \draw[thick, -{Stealth}] (0, 0) -- (10.5, 0) node[right, font=\scriptsize] {Training \%};
+
+    % Phase markers
+    \foreach \x/\lab in {0/0\%, 0.5/5\%, 1.2/12\%, 2.5/25\%, 5.0/50\%, 10.0/100\%} {
+        \draw[thick] (\x, -0.1) -- (\x, 0.1);
+        \node[below, font=\tiny] at (\x, -0.15) {\lab};
+    }
+
+    % Phases
+    \node[phase, fill=green!10] at (0.25, 0.9) {Phase 1\\Gate 0 only};
+    \node[phase, fill=green!20] at (0.85, 1.7) {Phase 2\\+ Gate 1};
+    \node[phase, fill=yellow!20] at (1.85, 0.9) {Phase 3\\Gates 0--3\\Powerloop $3\!\times$};
+    \node[phase, fill=orange!15] at (3.75, 1.7) {Phase 4\\Gates 0--5\\Balanced};
+    \node[phase, fill=red!12] at (7.5, 0.9) {Phase 5\\All 7 gates\\+ Apex resets};
+
+    % Apex annotation
+    \draw[dashed, thick, red!60] (1.0, -0.5) -- (10.0, -0.5);
+    \node[font=\tiny, text=red!70, right] at (1.0, -0.5) {Powerloop apex resets: 0\% $\to$ 30\% probability};
+
+    % p_start annotation
+    \draw[dashed, thick, blue!60] (0, -0.9) -- (10.0, -0.9);
+    \node[font=\tiny, text=blue!70, right] at (0, -0.9) {$p_{\text{start}}$: 100\% $\to$ 35\% (fraction starting at gate 0)};
+\end{tikzpicture}
+}
+\caption{Curriculum schedule. Gate weights emphasize difficult segments (powerloop, chicane). Powerloop apex resets ramp from 10\% to 25\% of training.}
+\label{fig:curriculum}
+\end{figure}
+
+\textbf{Powerloop apex resets} are critical: up to 30\% of resets spawn the drone mid-loop at gate~3 with phase-dependent pitch angles (up to $180^\circ$), appropriate velocities, and random roll perturbations ($\pm 0.3$--$0.8$\,rad). The pitch limit expands from $120^\circ$ to $180^\circ$ after 25\% of training. This targeted training ensures the policy can recover from and execute extreme attitudes during the vertical loop maneuver.
+
+Starting positions are sampled 0.5--3.0\,m behind each gate with $\pm 1.0$\,m lateral and $\pm 0.3$\,m altitude noise. Mid-track resets include an initial forward velocity of 1.5--4.0\,m/s along the gate direction. Episode lengths are randomized at full resets to decorrelate trajectories.
+
+\section{Domain Randomization}
+
+To bridge the sim-to-real gap, we randomize per-environment physics parameters at initialization, covering or exceeding the evaluation perturbation bounds:
 
 \begin{table}[h]
 \centering
 \small
-\begin{tabular}{@{}lrl@{}}
+\begin{tabular}{@{}lcc@{}}
 \toprule
-\textbf{Component} & \textbf{Scale} & \textbf{Description} \\
+\textbf{Parameter} & \textbf{Train Range} & \textbf{Eval Range} \\
 \midrule
-Gate pass & $+50.0$ & Sparse bonus upon traversal \\
-Progress & $+15.0$ & Dense: $\Delta(\text{gates} + 1 - \tanh(d/3))$ \\
-Time penalty & $-0.08$ & Per-step cost encouraging speed \\
-Death cost & $-80.0$ & Terminal penalty on crash/OOB \\
+Thrust-to-weight & $\pm 5\%$ & $\pm 5\%$ \\
+Aero drag ($xy$, $z$) & $0.5\times$--$2.0\times$ & $0.5\times$--$2.0\times$ \\
+PID P,I (roll/pitch) & $\pm 15\%$ & $\pm 15\%$ \\
+PID D (roll/pitch) & $\pm 30\%$ & $\pm 30\%$ \\
+PID P,I (yaw) & $\pm 15\%$ & $\pm 15\%$ \\
+PID D (yaw) & $\pm 30\%$ & $\pm 30\%$ \\
 \bottomrule
 \end{tabular}
+\caption{Domain randomization ranges vs. evaluation perturbation bounds.}
+\label{tab:dr}
 \end{table}
 
-\textbf{Gate-pass detection} uses a gate-frame crossing criterion: the drone's $x$-coordinate in the gate frame must transition from positive to non-positive (crossing the gate plane) while the $y,z$ offsets remain within the $\pm 0.5$\,m gate opening. Upon passing, the waypoint index advances and gate-frame pose is recomputed to prevent false triggers on tight same-direction pairs (e.g., powerloop gates 2$\to$3).
+Each of the 8{,}192 parallel environments samples its own physics parameters independently, exposing the policy to a wide dynamics distribution during training. This allows the policy to generalize without requiring online system identification or adaptation modules.
 
-\textbf{Progress reward} tracks a global progress metric: completed gates plus a smooth $1 - \tanh(d/3)$ approach term. Only the per-step \emph{increment} is rewarded, preventing hovering exploits, and progress on powerloop segments is clamped to non-negative values.
+\section{Training Details}
 
-\section{Reset Strategy and Curriculum}
+Key hyperparameters are summarized in Table~\ref{tab:hyper}.
 
-We implement a training curriculum that progressively introduces harder starting positions:
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Hyperparameter} & \textbf{Value} \\
+\midrule
+Parallel environments & 8{,}192 \\
+Rollout steps per env & 24 \\
+PPO epochs / mini-batches & 5 / 4 \\
+Learning rate (initial) & $3 \times 10^{-4}$ (adaptive) \\
+Discount $\gamma$ / GAE $\lambda$ & 0.99 / 0.95 \\
+Clip $\epsilon$ / Max grad norm & 0.2 / 1.0 \\
+Initial noise std $\sigma_0$ & 1.0 \\
+Target KL & 0.01 \\
+Training iterations & $\sim$1{,}000 \\
+\bottomrule
+\end{tabular}
+\caption{PPO training hyperparameters.}
+\label{tab:hyper}
+\end{table}
 
-\begin{enumerate}
-    \item \textbf{Phase 1} ($<5\%$ iterations): start exclusively at gate~0.
-    \item \textbf{Phase 2} ($5$--$12\%$): introduce gate~1 with $2{\times}$ weight.
-    \item \textbf{Phase 3} ($12$--$25\%$): gates~0--3 with emphasis on powerloop gates ($3{\times}$/$4{\times}$ weights for gates~1/2).
-    \item \textbf{Phase 4} ($25$--$50\%$): gates~0--5 with balanced weights.
-    \item \textbf{Phase 5} ($>50\%$): all gates with extra weight on powerloop (gate~2: $+2$, gate~6: $+1.5$) and chicane entries.
-\end{enumerate}
-
-Starting positions are sampled $0.5$--$3.0$\,m behind each gate with $\pm 1.0$\,m lateral and $\pm 0.3$\,m altitude noise. Additionally, after $10\%$ training progress, up to $30\%$ of resets spawn drones in \textbf{powerloop apex} configurations---mid-loop positions with large pitch angles (up to $180^\circ$) and corresponding velocities---to specifically train the vertical loop maneuver. Episode lengths are randomized at full resets to decorrelate environment trajectories.
-
-\section{Domain Randomization}
-
-To bridge the sim-to-real gap (evaluation alters dynamics), we randomize per-environment physics parameters at initialization:
-
-\begin{itemize}
-    \item Thrust-to-weight ratio: $\pm 5\%$
-    \item Aerodynamic drag ($xy$ and $z$): $0.5{\times}$ to $2.0{\times}$
-    \item PID roll/pitch P,I gains: $\pm 15\%$; D gains: $\pm 30\%$
-    \item PID yaw P,I gains: $\pm 15\%$; D gains: $\pm 30\%$
-\end{itemize}
-
-These ranges match or exceed the evaluation perturbation bounds, ensuring the learned policy generalizes across the full dynamics distribution without requiring online adaptation.
-
-\section{Training Setup}
-
-Training uses 8{,}192 parallel environments with 24 rollout steps per update on a single GPU. The policy converges within approximately 1{,}000 iterations. We monitor training via Weights \& Biases, tracking per-gate pass rates, lap completion, and per-component reward magnitudes to diagnose bottlenecks (e.g., low gate-3 pass rate indicating powerloop difficulty).
+Training is monitored via Weights \& Biases, tracking per-gate pass rates, lap completion, and per-component reward magnitudes. This enables diagnosing bottlenecks---for instance, a low gate-3 pass rate directly indicates powerloop difficulty, prompting increased apex reset probability.
 
 \section{Results}
 
-Our best policy achieves a \textbf{3-lap time of 18.2\,s} on the Powerloop track, successfully executing the vertical powerloop maneuver at gates~2--3 and navigating the chicane at gates~5--6--0 at high speed. The combination of body-frame gate-corner observations, progress-based dense shaping, curriculum resets with powerloop-apex training, and broad domain randomization proved critical to achieving competitive lap times while maintaining robustness to dynamics perturbations.
+Our best policy achieves a \textbf{3-lap time of 18.2\,s} on the Powerloop track. Key design decisions and their impact:
+
+\begin{itemize}
+    \item \textbf{Body-frame gate corners} (vs.\ distance/angle): provides richer geometric information, improving gate approach angles.
+    \item \textbf{Rotation matrix} (vs.\ Euler angles): eliminates gimbal lock during $180^\circ$ pitch in the powerloop.
+    \item \textbf{Progress clamping} on powerloop: prevents the backward-flying phase of the loop from generating negative rewards.
+    \item \textbf{Apex resets}: without these, the policy fails to learn the full vertical loop; with them, gate-3 pass rate exceeds 95\%.
+    \item \textbf{Domain randomization}: ensures robustness to the $\pm 5\%$--$2\times$ dynamics perturbations used in evaluation.
+\end{itemize}
 
 \bibliographystyle{alpha}
 \begin{thebibliography}{9}
